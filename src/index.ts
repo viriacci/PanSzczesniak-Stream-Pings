@@ -180,7 +180,21 @@ async function subscribeYoutube(channelId: string, callback: string, env: Env) {
   if (!response.ok) throw new Error("YouTube (WebSub) nie przyjął subskrypcji.");
 }
 function templateText(value:string, vars:Record<string,string>){return value.replace(/\{(streamer|kategoria|tytul|link)\}/g,(match,key)=>vars[key]??match).slice(0,2000);}
-async function discordYoutube(row: YoutubeChannel, video: { id: string; title: string; author: string } | null, test = false) {
+async function freshYoutubeThumbnail(id: string): Promise<Blob> {
+  // Fetch a new copy rather than reusing Discord’s cached remote image URL.
+  for (const quality of ["maxresdefault", "hqdefault"]) {
+    try {
+      const image = await fetch(`https://i.ytimg.com/vi/${encodeURIComponent(id)}/${quality}.jpg?refresh=${crypto.randomUUID()}`, { redirect:"error", signal:AbortSignal.timeout(8000) });
+      if (!image.ok || !/^image\/jpeg(?:;|$)/i.test(image.headers.get("content-type") ?? "")) continue;
+      const length = Number(image.headers.get("content-length") || 0);
+      if (length > 4 * 1024 * 1024) continue;
+      const blob = await image.blob();
+      if (blob.size > 0 && blob.size <= 4 * 1024 * 1024) return blob;
+    } catch { /* Try the lower-resolution thumbnail. */ }
+  }
+  throw new Error("Nie udało się pobrać aktualnej miniatury YouTube. Pingu nie wysłano.");
+}
+async function discordYoutube(row: YoutubeChannel, video: { id: string; title: string; author: string } | null, test = false, refreshThumbnail = false) {
   if (!row.webhook_url) throw new Error("Brakuje webhooka Discord dla tego kanału.");
   const target = row.webhook_url + (row.webhook_url.includes("?") ? "&" : "?") + "wait=true&with_components=true";
   const role = !test && row.role_id ? `<@&${row.role_id}>` : "";
@@ -188,16 +202,17 @@ async function discordYoutube(row: YoutubeChannel, video: { id: string; title: s
   const id = video?.id ?? "dQw4w9WgXcQ";
   const title = video?.title ?? (test ? "To jest wiadomość testowa" : "Nowy film");
   const author = video?.author ?? row.channel_title;
+  const thumbnail = refreshThumbnail && video && !test ? await freshYoutubeThumbnail(id) : undefined;
   const payload = {
     content: role, allowed_mentions: mention,
     embeds: [{
       author: { name: author }, title,
       url: `https://www.youtube.com/watch?v=${id}`, description: templateText(row.message_text,{streamer:author,tytul:title,link:"https://www.youtube.com/watch?v="+id}),
-      color: row.color, image: { url: `https://i.ytimg.com/vi/${id}/hqdefault.jpg` }
+      color: row.color, image: { url: thumbnail ? "attachment://youtube-thumbnail.jpg" : `https://i.ytimg.com/vi/${id}/hqdefault.jpg` }
     }],
     components: [{ type: 1, components: [{ type: 2, style: 5, label: "Obejrzyj film", url: `https://www.youtube.com/watch?v=${id}` }] }]
   };
-  const response = await sendDiscord(target, payload);
+  const response = await sendDiscord(target, payload, thumbnail);
   if (!response.ok) throw new Error("Discord odrzucił wiadomość (sprawdź webhook i uprawnienia roli).");
 }
 async function discord(channel: Channel, origin: string, stream: Awaited<ReturnType<typeof twitchStream>>, test = false) {
@@ -226,9 +241,15 @@ async function discord(channel: Channel, origin: string, stream: Awaited<ReturnT
   if (!response.ok) throw new Error("Discord odrzucił wiadomość (sprawdź webhook i uprawnienia roli).");
 }
 
-async function sendDiscord(target:string,payload:unknown) {
+async function sendDiscord(target:string,payload:unknown,thumbnail?:Blob) {
   const u = new URL(target);
   if (u.protocol !== "https:" || !["discord.com","discordapp.com","canary.discord.com","ptb.discord.com","canary.discordapp.com","ptb.discordapp.com"].includes(u.hostname) || u.username || u.password || u.port || !/^\/api\/webhooks\/\d+\/[A-Za-z0-9_-]+$/.test(u.pathname)) throw new Error("Niepoprawny webhook Discord");
+  if (thumbnail) {
+    const form = new FormData();
+    form.append("payload_json", JSON.stringify(payload));
+    form.append("files[0]", thumbnail, "youtube-thumbnail.jpg");
+    return fetch(u, {method:"POST",redirect:"error",body:form,signal:AbortSignal.timeout(12000)});
+  }
   return fetch(u, {method:"POST",redirect:"error",headers:{"content-type":"application/json"},body:JSON.stringify(payload),signal:AbortSignal.timeout(12000)});
 }
 function validWebhook(value:string) {
@@ -420,7 +441,7 @@ export default {
           const videoId = extractVideoId(String(body.video_url ?? ""));
           if (!videoId) return json({ error: "Nie rozpoznano linku do filmu YouTube." }, 400);
           const meta = await fetchVideoMeta(videoId);
-          await discordYoutube(row, { id: videoId, title: meta.title, author: meta.author });
+          await discordYoutube(row, { id: videoId, title: meta.title, author: meta.author }, false, true);
           await env.DB.prepare("INSERT OR IGNORE INTO received_events(event_id) VALUES(?)").bind("yt:"+key+":"+videoId).run();
           return json({ ok: true });
         } catch (error) { return json({ error: error instanceof Error ? error.message : "Błąd" }, 400); }
@@ -569,7 +590,7 @@ document.querySelector('#connect')?.addEventListener('click',async()=>{try{await
 const ytEl=document.querySelector('#youtube');let ytChannels=[];
 function renderYt(){ytEl.innerHTML=ytChannels.map(c=>\`<article class="card"><h2>\${esc(c.account_key)}</h2><label><input data-f="enabled" type="checkbox" \${c.enabled?'checked':''}> Powiadomienia aktywne</label><label>Link do kanału YouTube<input data-f="channel_url" value="\${esc(c.channel_url)}" placeholder="np. youtube.com/@nazwa"></label>\${c.channel_id?\`<p class="hint">Podłączono: \${esc(c.channel_title||c.channel_id)}</p>\`:''}<label>ID roli<input data-f="role_id" inputmode="numeric" value="\${esc(c.role_id)}" placeholder="np. 123456789012345678"></label><label>Tekst<input data-f="message_text" value="\${esc(c.message_text)}"></label><label>Kolor embeda<div class="colorrow"><input data-f="color" type="color" value="#\${Number(c.color).toString(16).padStart(6,'0')}"><input data-f="color_hex" type="text" maxlength="7" value="#\${Number(c.color).toString(16).padStart(6,'0')}" placeholder="#RRGGBB"></div></label><label>Webhook Discorda<input data-f="webhook_url" type="password" placeholder="\${c.has_webhook?'zapisany — wpisz tylko aby zmienić':'https://discord.com/api/webhooks/...'}"></label><button data-a="save">Zapisz</button><button class="secondary" data-a="test">Wyślij test</button><hr style="border-color:rgba(255,255,255,.1);margin:16px 0"><label>Ping o istniejącym filmie (link)<input data-f="video_url" placeholder="https://www.youtube.com/watch?v=..."></label><button class="secondary" data-a="ping">Wyślij ping o tym filmie</button></article>\`).join('')}
 ytEl.addEventListener('input',e=>{const t=e.target;if(t.dataset.f==='color'){const sib=t.parentElement.querySelector('[data-f="color_hex"]');if(sib)sib.value=t.value}if(t.dataset.f==='color_hex'){if(/^#[0-9a-fA-F]{6}$/.test(t.value)){const sib=t.parentElement.querySelector('[data-f="color"]');if(sib)sib.value=t.value}}})
-ytEl.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;const card=b.closest('.card'),c=ytChannels[[...ytEl.children].indexOf(card)];try{if(b.dataset.a==='save'){const get=f=>card.querySelector('[data-f="'+f+'"]').value;await api('/api/youtube/'+c.account_key,{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({enabled:card.querySelector('[data-f="enabled"]').checked,channel_url:get('channel_url'),role_id:get('role_id'),message_text:get('message_text'),webhook_url:get('webhook_url'),color:parseInt(get('color').slice(1),16)})});await loadYt();toast('Zapisano.')}else if(b.dataset.a==='test'){await api('/api/youtube/'+c.account_key+'/test',{method:'POST'});toast('Wysłano test.')}else if(b.dataset.a==='ping'){const video_url=card.querySelector('[data-f="video_url"]').value;await api('/api/youtube/'+c.account_key+'/ping',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({video_url})});toast('Wysłano ping o filmie.')}}catch(x){toast(x.message,true)}})
+ytEl.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;const card=b.closest('.card'),c=ytChannels[[...ytEl.children].indexOf(card)];try{if(b.dataset.a==='save'){const get=f=>card.querySelector('[data-f="'+f+'"]').value;await api('/api/youtube/'+c.account_key,{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({enabled:card.querySelector('[data-f="enabled"]').checked,channel_url:get('channel_url'),role_id:get('role_id'),message_text:get('message_text'),webhook_url:get('webhook_url'),color:parseInt(get('color').slice(1),16)})});await loadYt();toast('Zapisano.')}else if(b.dataset.a==='test'){await api('/api/youtube/'+c.account_key+'/test',{method:'POST'});toast('Wysłano test.')}else if(b.dataset.a==='ping'){const video_url=card.querySelector('[data-f="video_url"]').value;await api('/api/youtube/'+c.account_key+'/ping',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({video_url})});toast('Wysłano ping o filmie z aktualną miniaturą.')}}catch(x){toast(x.message,true)}})
 async function loadYt(){ytChannels=await api('/api/youtube');renderYt()}loadYt();
 async function load(){channels=await api('/api/channels');render()}load();
 const historyEl=document.querySelector('#history');
